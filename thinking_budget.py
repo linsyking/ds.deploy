@@ -1,4 +1,4 @@
-"""Connect Anthropic thinking budgets to SGLang 0.5.23's native grammar masks.
+"""Connect Anthropic thinking budgets to SGLang 1.0.0's native grammar masks.
 
 Loaded by ds41ctl in the API process and spawned scheduler processes. Package
 files are untouched. No client-supplied executable logit processor is enabled.

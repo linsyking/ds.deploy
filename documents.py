@@ -1,6 +1,6 @@
 """Anthropic document input adapter: PDF text AND page images, before validation.
 
-SGLang 0.5.23 accepts images (also inside tool results) but its discriminated
+SGLang 1.0.0 accepts images (also inside tool results) but its discriminated
 content union rejects documents. Expand at the ASGI boundary so both its
 request validator and its native vision converter receive supported blocks.
 No model/package files or response semantics are patched.

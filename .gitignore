@@ -13,3 +13,4 @@ models/
 logs/
 sglang.log
 /audit
+config.api.toml

@@ -41,6 +41,9 @@ EXA_API_KEY = PRIVATE / 'exa-api-key'
 FRPC_CONFIG = PRIVATE / 'frpc.toml'
 FRPC_STATE = RUNS / 'frpc.json'
 FRPC_LOG = RUNS / 'frpc.log'
+SUPERVISOR_STATE = RUNS / 'tunnel-supervisor.json'
+SUPERVISOR_LOG = RUNS / 'tunnel-supervisor.log'
+TUNNEL_START_ATTEMPTS = 3
 LOCAL_BIN = Path('/scratch_local/user_data/yiming/.local/bin')
 GOST_URL = 'http://127.0.0.1:18080?resolver=https://1.1.1.1/dns-query'
 
@@ -242,15 +245,24 @@ def preflight(cfg):
         raise RuntimeError('GPUs have existing compute processes; refusing to disturb them: ' + busy)
 
 
+CUDA_TOOLKIT = Path('/scratch_local/user_data/yiming/cuda-13.0')
+
+
 def launch_environment(cfg):
     venv = ROOT / '.venvs/sglang'
     site = next((venv / 'lib').glob('python*/site-packages'))
-    cuda = site / 'nvidia/cu13'
+    # SGLang 1.0 JIT links `$CUDA_HOME/lib64/libcudart.so` and `lib64/stubs/libcuda.so`,
+    # which the pip wheels lack, so compile against the full toolkit. Its versions match
+    # torch's pip CUDA 13.0 wheels exactly (cudart 13.0.96, nvcc/nvvm/nvJitLink 13.0.88),
+    # and those wheels stay first on LD_LIBRARY_PATH at runtime.
+    if not (CUDA_TOOLKIT / 'bin/nvcc').exists():
+        raise RuntimeError(f'CUDA toolkit not found: {CUDA_TOOLKIT}')
+    runtime = site / 'nvidia/cu13/lib'
     cache = RUNS / 'kernel-cache/sglang'
     env = os.environ.copy()
-    env.update(CUDA_HOME=str(cuda), CUDA_PATH=str(cuda),
-               PATH=f'{cuda}/bin:{venv}/bin:/scratch_local/user_data/yiming/.local/bin:' + env.get('PATH', ''),
-               LD_LIBRARY_PATH=f'{cuda}/lib:' + env.get('LD_LIBRARY_PATH', ''),
+    env.update(CUDA_HOME=str(CUDA_TOOLKIT), CUDA_PATH=str(CUDA_TOOLKIT),
+               PATH=f'{CUDA_TOOLKIT}/bin:{venv}/bin:/scratch_local/user_data/yiming/.local/bin:' + env.get('PATH', ''),
+               LD_LIBRARY_PATH=f'{runtime}:' + env.get('LD_LIBRARY_PATH', ''),
                TMPDIR=str(RUNS / 'tmp'), HF_HOME='/scratch_local/user_data/yiming/.cache/huggingface',
                HF_HUB_OFFLINE='1', HF_HUB_DISABLE_TELEMETRY='1', TOKENIZERS_PARALLELISM='false',
                OMP_NUM_THREADS='8', CUDA_VISIBLE_DEVICES='0,1,2,3', NCCL_DEBUG='WARN',
@@ -356,33 +368,49 @@ def engine():
         kill_process_tree(os.getpid(), include_parent=False)
 
 
-def start(cfg, no_wait):
+def start(cfg, no_wait, tunnel=True):
+    """Start the engine. Unless tunnel=False, a supervisor opens the tunnel once the
+    API is healthy and closes it when the engine exits (see tunnel_supervisor)."""
     os.umask(0o077)
     with locked():
         state = tracked_state()
-        if session_exists() or state_is_alive(state):
-            if healthy(cfg):
-                print(f'Already healthy: http://{cfg["host"]}:{cfg["port"]}/v1')
-                return
+        running = session_exists() or state_is_alive(state)
+        if running and not healthy(cfg):
             raise RuntimeError('An owned service is starting or unhealthy; inspect status/logs before restarting')
-        if state and group_members(state['pgid']):
-            raise RuntimeError('Owned child processes remain; run stop before starting')
-        preflight(cfg)
-        (ROOT / 'logs').mkdir(exist_ok=True)
-        if LOG.exists():
-            stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')
-            LOG.rename(ROOT / 'logs' / f'sglang-{stamp}.log')
-        command = 'exec ' + shlex.join([sys.executable, str(ROOT / 'ds41ctl'), '_serve'])
-        command += ' > ' + shlex.quote(str(LOG)) + ' 2>&1'
-        tmux('new-session', '-d', '-s', SESSION, '-c', ROOT, command)
+        if not running:
+            if state and group_members(state['pgid']):
+                raise RuntimeError('Owned child processes remain; run stop before starting')
+            preflight(cfg)
+            (ROOT / 'logs').mkdir(exist_ok=True)
+            if LOG.exists():
+                stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+                LOG.rename(ROOT / 'logs' / f'sglang-{stamp}.log')
+            command = 'exec ' + shlex.join([sys.executable, str(ROOT / 'ds41ctl'), '_serve'])
+            command += ' > ' + shlex.quote(str(LOG)) + ' 2>&1'
+            tmux('new-session', '-d', '-s', SESSION, '-c', ROOT, command)
+        if tunnel:
+            supervisor_start()
+    if running:
+        print(f'Already healthy: http://{cfg["host"]}:{cfg["port"]}/v1')
+        if tunnel:
+            tunnel_start(cfg)  # idempotent; reopens a tunnel that was stopped by hand
+            wait_for_tunnel(cfg)
+        return
     print(f'Started {cfg["hostname"]} TP4 with vision. Log: {LOG}', flush=True)
+    if tunnel:
+        print(f'Tunnel: opens automatically when the API is healthy; closes when the engine stops '
+              f'(log: {SUPERVISOR_LOG})', flush=True)
+    else:
+        print('Tunnel: not started (--no-tunnel)', flush=True)
     if no_wait:
         return
     deadline = time.monotonic() + cfg['startup_timeout_seconds']
     report_at = 0
     while time.monotonic() < deadline:
         if healthy(cfg):
-            print(f'Ready: http://{cfg["host"]}:{cfg["port"]}/v1; model={cfg["served_model_name"]}')
+            print(f'Ready: http://{cfg["host"]}:{cfg["port"]}/v1; model={cfg["served_model_name"]}', flush=True)
+            if tunnel:
+                wait_for_tunnel(cfg)
             return
         if not session_exists():
             raise RuntimeError('Engine exited during startup; run ds41ctl logs')
@@ -390,11 +418,17 @@ def start(cfg, no_wait):
             print('Waiting for model loading, kernel warmup, and vision initialization...', flush=True)
             report_at = time.monotonic() + 30
         time.sleep(5)
-    raise RuntimeError('Readiness timed out; service was left running. Inspect status/logs before restarting.')
+    raise RuntimeError('Readiness timed out; service was left running'
+                       + (' and the tunnel will open when it becomes healthy' if tunnel else '')
+                       + '. Inspect status/logs before restarting.')
 
 
 def stop():
+    """Close the tunnel, then stop the engine. The supervisor goes first so it cannot
+    react to the engine exiting or reopen anything."""
     with locked():
+        supervisor_stop_locked()
+        tunnel_stop_locked()
         state = tracked_state()
         if state:
             info = proc_info(state['pid'])
@@ -414,7 +448,7 @@ def stop():
                     raise RuntimeError('Owned processes remain after termination; inspect driver/process state')
         if session_exists():
             tmux('kill-session', '-t', SESSION)
-        print('Owned DeepSeek service stopped. Logs and model files are preserved.')
+        print('Owned DeepSeek service and tunnel stopped. Logs and model files are preserved.')
 
 
 def status(cfg):
@@ -422,6 +456,8 @@ def status(cfg):
     is_healthy = healthy(cfg)
     print(f'API: {"healthy" if is_healthy else "not ready"} (http://{cfg["host"]}:{cfg["port"]}/v1)')
     print(f'Tmux: {"up" if session_exists() else "down"}; owned engine: {"up" if state_is_alive(state) else "down"}')
+    print(f'Tunnel: {"running" if state_is_alive(tunnel_state()) else "stopped"}; '
+          f'engine-bound supervisor: {"up" if state_is_alive(supervisor_state()) else "down"}')
     if state and state_is_alive(state):
         live = state['config']
         print('Checkpoint weights: ' + ('Heretic overlay (38 tensors)' if live.get('checkpoint_patch') else 'official'))
@@ -561,17 +597,108 @@ def tunnel_start(cfg):
     return tunnel_status(cfg)
 
 
+def terminate(state, name):
+    """SIGTERM a tracked process group and wait for its leader to exit."""
+    os.killpg(state['pgid'], signal.SIGTERM)
+    deadline = time.monotonic() + 10
+    while state_is_alive(state) and time.monotonic() < deadline:
+        time.sleep(0.2)
+    if state_is_alive(state):
+        raise RuntimeError(f'{name} did not exit after SIGTERM')
+
+
+def tunnel_stop_locked():
+    state = tunnel_state()
+    if state_is_alive(state):
+        terminate(state, 'FRPC')
+    print('FRPC stopped. The loopback GOST proxy is left available.', flush=True)
+
+
 def tunnel_stop():
     with locked():
-        state = tunnel_state()
-        if state_is_alive(state):
-            os.killpg(state['pgid'], signal.SIGTERM)
-            deadline = time.monotonic() + 10
-            while state_is_alive(state) and time.monotonic() < deadline:
-                time.sleep(0.2)
-            if state_is_alive(state):
-                raise RuntimeError('FRPC did not exit after SIGTERM')
-        print('FRPC stopped. The loopback GOST proxy is left available.')
+        tunnel_stop_locked()
+
+
+def supervisor_state():
+    return json.loads(SUPERVISOR_STATE.read_text()) if SUPERVISOR_STATE.exists() else None
+
+
+def supervisor_start():
+    """Launch the detached process that binds the tunnel to the engine's lifetime. Idempotent."""
+    if state_is_alive(supervisor_state()):
+        return
+    with SUPERVISOR_LOG.open('ab') as log:
+        child = subprocess.Popen([sys.executable, str(ROOT / 'ds41ctl'), '_tunnel-supervisor'],
+            cwd=ROOT, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+            start_new_session=True)
+    info = proc_info(child.pid)
+    if not info or info['state'] == 'Z':
+        raise RuntimeError('Tunnel supervisor exited immediately; inspect ' + str(SUPERVISOR_LOG))
+    SUPERVISOR_STATE.write_text(json.dumps(dict(info, started_at=time.time()), indent=2) + chr(10))
+
+
+def supervisor_stop_locked():
+    state = supervisor_state()
+    if state_is_alive(state):
+        terminate(state, 'Tunnel supervisor')
+    SUPERVISOR_STATE.unlink(missing_ok=True)
+
+
+def engine_alive():
+    return session_exists() or state_is_alive(tracked_state())
+
+
+def tunnel_supervisor(cfg):
+    """Open the tunnel once the engine is healthy; close it when the engine exits.
+
+    stop() terminates this process before closing the tunnel and the engine, so
+    the exit path below only runs when the engine goes away on its own (crash or
+    external kill). A manual tunnel-stop while the engine runs is respected: the
+    tunnel is opened once per engine start, not re-opened.
+    """
+    def log(message):
+        print(f'[{datetime.datetime.now():%Y-%m-%d %H:%M:%S}] {message}', flush=True)
+
+    log(f'Supervisor {os.getpid()} started; the tunnel opens when the API is healthy')
+    attempts, settled, missing = 0, False, 0
+    while missing < 2:  # two consecutive misses, so a transient tmux error cannot close the tunnel
+        missing = 0 if engine_alive() else missing + 1
+        if missing:
+            time.sleep(5)
+            continue
+        if not settled and healthy(cfg):
+            attempts += 1
+            try:
+                tunnel_start(cfg)
+                settled = True
+                log('Tunnel open')
+            except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+                log(f'Tunnel start attempt {attempts}/{TUNNEL_START_ATTEMPTS} failed: {error}')
+                if attempts >= TUNNEL_START_ATTEMPTS:
+                    settled = True
+                    log('Giving up; the engine stays up. Run ds41ctl tunnel-start after fixing the cause.')
+                else:
+                    time.sleep(25)
+        time.sleep(5)
+    log('Engine exited; closing the tunnel')
+    with locked():
+        tunnel_stop_locked()
+        state = supervisor_state()
+        if state and state.get('pid') == os.getpid():
+            SUPERVISOR_STATE.unlink(missing_ok=True)
+
+
+def wait_for_tunnel(cfg, timeout=90):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if state_is_alive(tunnel_state()):
+            print(f'Tunnel: running (server port 8312 -> {cfg["host"]}:{cfg["port"]})', flush=True)
+            return
+        if not state_is_alive(supervisor_state()):
+            break
+        time.sleep(2)
+    raise RuntimeError('The engine is ready but the tunnel did not open; the engine was left running. '
+                       f'Inspect {SUPERVISOR_LOG}, then run ds41ctl tunnel-start.')
 
 
 def vision_fixture():
@@ -852,8 +979,11 @@ def main():
         engine(); return 0
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['start', 'stop', 'restart', 'status', 'logs', 'sync', 'load', 'check',
-                                         'check-reasoning', 'check-budget', 'check-search', 'tunnel-start', 'tunnel-stop', 'tunnel-status', '_serve'])
+                                         'check-reasoning', 'check-budget', 'check-search', 'tunnel-start', 'tunnel-stop', 'tunnel-status',
+                                         '_serve', '_tunnel-supervisor'])
     parser.add_argument('--no-wait', action='store_true', help='Return after starting; inspect status for readiness')
+    parser.add_argument('--no-tunnel', action='store_true',
+                        help='start/restart: run the engine without opening the tunnel')
     parser.add_argument('--follow', action='store_true', help='Follow logs until interrupted')
     args = parser.parse_args()
     cfg = config()
@@ -879,12 +1009,14 @@ def main():
             sync(cfg)
         command = [sys.executable, str(ROOT / 'ds41ctl'), args.action]
         if args.no_wait: command.append('--no-wait')
+        if args.no_tunnel: command.append('--no-tunnel')
         if args.follow: command.append('--follow')
         return subprocess.call(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', cfg['host'], shlex.join(command)])
     if args.action == '_serve': serve(cfg)
-    elif args.action == 'start': start(cfg, args.no_wait)
+    elif args.action == '_tunnel-supervisor': tunnel_supervisor(cfg)
+    elif args.action == 'start': start(cfg, args.no_wait, tunnel=not args.no_tunnel)
     elif args.action == 'stop': stop()
-    elif args.action == 'restart': stop(); start(cfg, args.no_wait)
+    elif args.action == 'restart': stop(); start(cfg, args.no_wait, tunnel=not args.no_tunnel)
     elif args.action == 'status': return status(cfg)
     elif args.action == 'tunnel-start': return tunnel_start(cfg)
     elif args.action == 'tunnel-stop': tunnel_stop()

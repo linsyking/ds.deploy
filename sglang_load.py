@@ -59,7 +59,7 @@ def render(base):
     print(f'SGLang load — {datetime.datetime.now():%Y-%m-%d %H:%M:%S} — {base}')
     print('Requests: ' + display(values.get('num_running_reqs')) + ' running, ' +
           display(values.get('num_queue_reqs')) + ' queued; configured max ' + display(maximum))
-    print('Model: ' + str(cfg.get('served_model_name', 'deepseek-v4.1-flash-1017')) +
+    print('Model: ' + str(cfg.get('served_model_name', 'deepseek-v4.1-flash-1214')) +
           '; TP4; context ' + display(cfg.get('context_length')))
     print('Vision configured: ' + str(cfg.get('enable_multimodal', 'n/a')) +
           '; prefill chunk ' + display(cfg.get('chunked_prefill_size')))

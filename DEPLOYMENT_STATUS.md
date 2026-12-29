@@ -1,4 +1,41 @@
-# Deployment status — 2026-11-12
+# Deployment status — 2026-12-14
+
+## SGLang 1.0.0 and DeepSeek-V4.1-Flash-1214 on c02
+
+The service now runs deepseek-ai/DeepSeek-V4.1-Flash-1214 (revision
+1589ebaad349c28fa53ee02584ff0b48c1728522), served as `deepseek-v4.1-flash-1214`, on
+SGLang 1.0.0. All 85 checkpoint files (510,311,320,090 bytes) were hash-verified
+against the Hugging Face LFS/git hashes before first use. The config, tokenizer
+and tensor layout are unchanged from 1017, so serving.json only changed the model
+path and name. The 1214 DSpark draft head is bundled and loaded.
+
+Stack: SGLang 1.0.0, PyTorch 2.14.1, FlashInfer 0.7.4 / cu130, sglang-kernel
+0.4.11, sgl-deep-gemm 0.2.9, deepseek-recipe 0.2.0, transformers 5.19.0, NVIDIA
+driver 580.173.10. The pip CUDA wheels are pinned to exact 13.0 versions because a
+newer nvvm/crt breaks DeepGEMM's ptxas JIT. SGLang 1.0 JIT links against
+`$CUDA_HOME/lib64`, so `CUDA_HOME` points at the CUDA 13.0.3 toolkit in
+/scratch_local/user_data/yiming/cuda-13.0. Its component versions match the venv
+wheels exactly, and the wheels stay first on LD_LIBRARY_PATH at runtime.
+
+Custom components carried over unchanged: thinking-budget enforcement (1.0.0
+still does not enforce `budget_tokens` natively), PDF/text documents, and Exa
+search. Offline: 23 document tests, 14 search tests, the native validator
+regression and 8 MTI tests passed. Live on the final configuration: 8 standard,
+9 reasoning, 9 budget, 2 search and 6 document checks passed. A live probe of
+4-way parallel tool calls passed for Anthropic and OpenAI, JSON and streamed,
+with no DSML leakage, and effort low/medium/high requests passed. DSpark accept
+length was 4.0–5.45 (block 5). Cold first start took about 15 minutes (FlashInfer
+autotune and graph capture); warm restarts take about 2 minutes.
+
+Removed: Heretic weights and overlay patch, the 1017 checkpoint, the SGLang
+0.5.23 environment, and the ~/cuda-13.3 toolkit. The Heretic code remains but
+only supports 1017; keep `checkpoint_patch` unset. Pre-upgrade package freezes
+and logs are in `.runs/sglang-upgrade/`. Evidence:
+`audit/validation-20261214-143904/`, `audit/reasoning-check-20261214-143910/`,
+`audit/thinking-budget-20261214-143923/`,
+`audit/search-validation-20261214-143951/`, `audit/documents-20261214-144000/`.
+
+Sections below are historical and describe the 1017 / SGLang 0.5.23 deployment.
 
 ## PDF document input on c02
 
@@ -111,7 +148,7 @@ Full c02 vision, reasoning, and explicit-budget validation remains pending.
 The older c04 measurements below are historical, not c02 validation results.
 No c13 changes were made.
 
-## Running service
+## Running service (as of 2026-10-31; superseded by the 1214 upgrade above)
 
 - c04 (10.78.202.32), four NVIDIA GB200 GPUs; no c13 changes in this deployment.
 - Model: deepseek-ai/DeepSeek-V4.1-Flash-1017, revision 1bae0e1088993b9b82de08f59de5be5a34e42170.

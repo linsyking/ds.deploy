@@ -1,8 +1,8 @@
 # DeepSeek V4.1 Flash on c02
 
-Single-node deployment of deepseek-ai/DeepSeek-V4.1-Flash-1017 on c02
-(10.78.202.30), using four GB200 GPUs and SGLang 0.5.23.
-Checkpoint revision: 1bae0e1088993b9b82de08f59de5be5a34e42170.
+Single-node deployment of deepseek-ai/DeepSeek-V4.1-Flash-1214 on c02
+(10.78.202.30), using four GB200 GPUs and SGLang 1.0.0.
+Checkpoint revision: 1589ebaad349c28fa53ee02584ff0b48c1728522.
 The downloaded checkpoint is hash-verified; native vision and DSpark draft
 weights are included. The model path and tunable values are in serving.json.
 
@@ -10,11 +10,12 @@ weights are included. The model path and tunable values are in serving.json.
 
 Run these commands in this repository on c02:
 
-    ./ds41ctl start
+    ./ds41ctl start            # engine, then the tunnel once the API is healthy
     ./ds41ctl status
     ./ds41ctl logs --follow
     ./ds41ctl restart
-    ./ds41ctl stop
+    ./ds41ctl stop             # closes the tunnel, then stops the engine
+    ./ds41ctl start --no-tunnel   # engine only (also accepted by restart)
     ./ds41ctl load
     ./sglang_load.py 2
     ./ds41ctl check
@@ -22,27 +23,13 @@ Run these commands in this repository on c02:
     ./ds41ctl check-budget
     ./ds41ctl check-search
 
-### Official / Heretic weight switching
+### Heretic weights (retired)
 
-`./modelctl heretic` restarts the owned service with pqhaz's pinned 1017
-attention-weight replacements; `./modelctl official` restarts with the original
-weights. `./modelctl status` shows which variant is actually running. A failed
-startup or incomplete four-rank overlay audit automatically restores the
-previous configuration and service. Switching takes a full model restart.
-
-Both variants use the same original 48 checkpoint shards. No shards are copied,
-patched on disk, or removed. The only additional weight file is the 1.59 GB
-`heretic_patch.safetensors` under `.runs/heretic/source/12d58ad0878b5008e80d720251adb969a0069412/patch/`.
-`checkpoint_overlay.py` substitutes its 38 named CPU tensors before native
-SGLang TP sharding; experts, scales, vision, tokenizer, encoding and DSpark draft
-weights stay on the native loading path. The added upstream Jinja template is
-not used. Patch SHA-256, original revision, tensor names, shapes and dtypes are
-checked, with per-rank load records under `.runs/heretic/loads/`.
-
-Only `checkpoint_patch` in serving.json changes when selecting Heretic. The
-model path, served model alias, authentication, forwarding and inference
-settings are retained. Configuration backups and switch outcomes are under
-`.runs/model-switch/`. Keep the patch file for future Heretic starts.
+The Heretic overlay (`modelctl`, `checkpoint_overlay.py`) only supports the
+1017 checkpoint and refuses any other base revision. Its patch file and the
+1017 checkpoint were removed with the 1214 upgrade; keep `checkpoint_patch`
+out of serving.json. The upstream `chat_template.jinja` is not used: SGLang
+encodes V4.1 prompts with deepseek-recipe.
 
 The active target is now c02. Local start/restart uses local files; sync is a
 no-op on c02. The former c04 service was stopped and is being left to exit after
@@ -55,11 +42,13 @@ present or a GPU reports a recovery action. Startup includes weight loading,
 CUDA graph capture and native vision warmup; allow several minutes.
 
 Edit serving.json and restart to change engine settings. The service uses the
-installed .venvs/sglang environment, its CUDA 13 toolchain, and node-local
-scratch caches under .runs/kernel-cache/sglang. Model files are at
-/scratch_local/user_data/yiming/models/DeepSeek-V4.1-Flash-1017.
+installed .venvs/sglang environment, its CUDA 13.0 runtime wheels, the CUDA
+13.0 toolkit at /scratch_local/user_data/yiming/cuda-13.0 (CUDA_HOME, used for
+JIT compilation), and node-local scratch caches under .runs/kernel-cache/sglang.
+Model files are at
+/scratch_local/user_data/yiming/models/DeepSeek-V4.1-Flash-1214.
 GPU reset/reboot and automatic crash-restart are deliberately not performed.
-A machine reboot requires starting the service and tunnel again.
+A machine reboot requires running ./ds41ctl start again; it also opens the tunnel.
 
 ## Experimental MTI decoding
 
@@ -86,7 +75,7 @@ oracle for synthetic checks only; measured benchmark runs use native kernels.
 
 Internal OpenAI-compatible base URL: http://10.78.202.30:18000/v1
 Anthropic-compatible base URL: http://10.78.202.30:18000
-Model name: deepseek-v4.1-flash-1017
+Model name: deepseek-v4.1-flash-1214
 
 Use the separate API credential in .secrets/api-key. For Claude Code, set
 ANTHROPIC_BASE_URL to the Anthropic base URL, ANTHROPIC_AUTH_TOKEN to that key,
@@ -273,7 +262,7 @@ queries and domain filters are cached for ten minutes, including concurrent
 requests. Search failures return an explicit 502 rather than an unsearched answer.
 Requests without a server search tool pass through unchanged.
 
-The adapter reuses SGLang 0.5.23's native Exa HTTP client. Upstream Exa execution
+The adapter reuses SGLang's native Exa HTTP client. Upstream Exa execution
 is officially supported for GPT-OSS/OpenAI Responses; the DeepSeek Anthropic
 bridge is local code, following the GLM deployment's approach. It returns
 ordinary model text with source links, not native Anthropic server-tool events
@@ -287,6 +276,18 @@ search request if the query is not cached. Unit checks require no external calls
 python3 -m unittest -v test_web_search.py.
 
 ## Remote tunnel
+
+The tunnel is bound to the engine. `start` launches a small detached
+supervisor (state `.runs/tunnel-supervisor.json`, log
+`.runs/tunnel-supervisor.log`). It opens the tunnel once the API is healthy,
+retrying up to three times, then watches the engine. If the engine exits for
+any reason, including a crash or an external kill, it closes the tunnel. `stop`
+stops the supervisor, then the tunnel, then the engine. A manual tunnel-stop
+while the engine runs is respected and not undone. Running `start` again on a
+healthy engine reopens it. If startup outlasts the readiness timeout, the
+tunnel still opens when the API becomes healthy.
+
+Manual control remains available:
 
     ./ds41ctl tunnel-start
     ./ds41ctl tunnel-status

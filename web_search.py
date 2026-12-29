@@ -29,7 +29,7 @@ class ExaSearch:
             num_results=5, search_type='auto', include_highlights=True), timeout=15)
 
     async def __call__(self, query, include, exclude):
-        # SGLang 0.5.23's public search() has no domain-filter arguments.
+        # SGLang's public search() (0.5.23 and 1.0.0) has no domain-filter arguments.
         payload = self.client._search_payload(query)
         if include:
             payload['includeDomains'] = list(include)
